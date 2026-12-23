@@ -1,0 +1,4 @@
+- insert:
+    - id: doubao-acp
+      name: dsh-doubao
+      config: {}
