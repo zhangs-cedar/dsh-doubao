@@ -36,3 +36,7 @@ export function bridgeCatalog(catalog) {
     inputSchema: tool.inputSchema,
   }));
 }
+
+export function catalogKey(catalog) {
+  return createHash('sha256').update(JSON.stringify(bridgeCatalog(catalog))).digest('hex');
+}

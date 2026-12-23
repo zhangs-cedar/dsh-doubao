@@ -40,9 +40,11 @@ function debug(...args) {
 }
 
 /**
- * One `doubao acp serve` session that lives across DSH tool steps inside a single
- * user turn: ACP tool calls arrive on the local socket from the stdio MCP bridge,
- * become pending DSH tool calls, and are resolved when DSH posts the tool results.
+ * One `doubao acp serve` session. It lives across DSH tool steps inside a user
+ * turn (ACP tool calls arrive on the local socket from the stdio MCP bridge,
+ * become pending DSH tool calls, and are resolved when DSH posts the tool
+ * results), and may be parked after the turn so the next user turn on the same
+ * DSH history can continue it with only the new messages.
  */
 export class DoubaoAcpTurn {
   events = [];
@@ -61,6 +63,17 @@ export class DoubaoAcpTurn {
   dir;
   socketPath;
   catalogPath;
+  sessionId;
+  // Reuse bookkeeping, maintained by the adapter.
+  parked = false;
+  parkedAt = 0;
+  idleTimer;
+  seen = [];
+  finalText = '';
+  systemHash;
+  setupHash;
+  toolKey;
+  modelKey;
 
   constructor(config, catalog) {
     this.config = config;
@@ -84,6 +97,8 @@ export class DoubaoAcpTurn {
     if (this.closed) return;
     this.closed = error;
     if (this.timer) { clearTimeout(this.timer); this.timer = undefined; }
+    if (this.idleTimer) { clearTimeout(this.idleTimer); this.idleTimer = undefined; }
+    this.parked = false;
     for (const item of this.rpc.values()) item.reject(error);
     this.rpc.clear();
     this.pending.clear();
@@ -200,7 +215,31 @@ export class DoubaoAcpTurn {
     return true;
   }
 
+  park(idleMs) {
+    this.parked = true;
+    this.parkedAt = Date.now();
+    this.idleTimer = setTimeout(() => this.close(new Error('Doubao ACP session idle timeout')), idleMs);
+    this.idleTimer.unref?.();
+  }
+
+  unpark() {
+    this.parked = false;
+    if (this.idleTimer) { clearTimeout(this.idleTimer); this.idleTimer = undefined; }
+  }
+
   async start(prompt) {
+    await this.open();
+    this.prompt(prompt);
+  }
+
+  prompt(text) {
+    if (this.closed) throw this.closed;
+    this.events = [];
+    void this.call('session/prompt', { sessionId: this.sessionId, prompt: [textBlock(text)] })
+      .then((done) => this.push({ done }), (error) => this.close(error));
+  }
+
+  async open() {
     this.dir = await mkdtemp(join(tmpdir(), 'dsh-doubao-'));
     // Doubao keeps its own built-in file/context tools; run it outside the real
     // workspace so only DSH tools (which execute in the DSH session workspace) can
@@ -255,8 +294,7 @@ export class DoubaoAcpTurn {
     }
     const created = await this.call('session/new', { cwd: this.cwd, mcpServers });
     if (!created.sessionId) throw new Error('Doubao ACP did not create a session');
+    this.sessionId = created.sessionId;
     debug('session', created.sessionId, 'tools', this.catalog.map((t) => t.mcpName).join(','));
-    void this.call('session/prompt', { sessionId: created.sessionId, prompt: [textBlock(prompt)] })
-      .then((done) => this.push({ done }), (error) => this.close(error));
   }
 }

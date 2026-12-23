@@ -1,14 +1,65 @@
+import { createHash } from 'node:crypto';
 import { blocksToPlainText } from './text.js';
 
 const THIRD_PARTY_PERSONA_LINE_RE = /^You are an? (?:AI|coding) (?:agent|assistant) powered by [^\n]+\.?\s*$/gim;
+const digest = (text) => createHash('sha256').update(text).digest('hex');
+const SETUP_SOURCE_KINDS = new Set(['agent-instructions', 'runtime-context', 'skill-catalog']);
 
 export function isEphemeralNotice(text) {
   const trimmed = text.trim();
-  return trimmed.startsWith('<system-reminder>')
-    || trimmed.startsWith('Time sampled while preparing turn ')
-    || trimmed.startsWith('Current runtime context.')
+  return trimmed.startsWith('Time sampled while preparing turn ')
     || trimmed.startsWith('You are repeating the exact same tool call')
-    || trimmed.startsWith('The user changed the approval policy ');
+    || trimmed.startsWith('The user changed the approval policy ')
+    || trimmed.startsWith('Current runtime context.');
+}
+
+// Classify a user-role message. DSH injects its context as extra user messages
+// wrapped in <system-reminder>: some are durable setup (workspace instructions,
+// session context, skills catalog), some are per-step notices (time, warnings).
+// Only real human messages count as conversation turns.
+function reminderKind(msg, text) {
+  const source = msg.source?.kind;
+  if (source === 'time-context' || isEphemeralNotice(text)) return 'transient';
+  if (SETUP_SOURCE_KINDS.has(source)) return 'setup';
+  if (text.startsWith('<system-reminder>')) {
+    if (text.includes('The following workspace instructions may be relevant')) return 'setup';
+    if (text.includes('The following information describes your current session')) return 'setup';
+    if (text.includes('A skill is a reusable set of task-specific instructions')) return 'setup';
+    return 'transient';
+  }
+  return null;
+}
+
+function userMessageKind(msg) {
+  if (msg.role !== 'user') return null;
+  const text = blocksToPlainText(msg.content).trim();
+  if (!text) return null;
+  return reminderKind(msg, text);
+}
+
+function setupKindOf(msg, text) {
+  const source = msg.source?.kind;
+  if (SETUP_SOURCE_KINDS.has(source)) return source;
+  if (text.includes('The following workspace instructions may be relevant')) return 'agent-instructions';
+  if (text.includes('The following information describes your current session')) return 'runtime-context';
+  if (text.includes('A skill is a reusable set of task-specific instructions')) return 'skill-catalog';
+  return 'system-reminder';
+}
+
+// Latest version of each durable reminder kind, in first-seen order.
+function collectSetup(messages) {
+  const latest = new Map();
+  for (const msg of messages) {
+    if (msg.role !== 'user') continue;
+    const text = blocksToPlainText(msg.content).trim();
+    if (!text || reminderKind(msg, text) !== 'setup') continue;
+    latest.set(setupKindOf(msg, text), text);
+  }
+  return [...latest.values()];
+}
+
+function formatSetup(setup) {
+  return `<workspace_setup>\n${setup.join('\n\n')}\n</workspace_setup>`;
 }
 
 function systemText(messages) {
@@ -35,15 +86,16 @@ function formatGuidelines(system, toolNames) {
 
 export function buildTurnPrompt(messages, toolNames) {
   const parts = [formatGuidelines(systemText(messages), toolNames)];
+  const setup = collectSetup(messages);
+  if (setup.length > 0) parts.push(formatSetup(setup));
   const nonSystem = messages.filter((m) => m.role !== 'system');
 
-  // The current human request: the last user message that is not a runtime notice.
+  // The current human request: the last user message that is not a reminder.
   let splitIdx = -1;
   for (let i = nonSystem.length - 1; i >= 0; i--) {
     const msg = nonSystem[i];
     if (msg.role !== 'user') continue;
-    const text = blocksToPlainText(msg.content).trim();
-    if (text && !isEphemeralNotice(text)) {
+    if (userMessageKind(msg) === null && blocksToPlainText(msg.content).trim()) {
       splitIdx = i;
       break;
     }
@@ -54,8 +106,9 @@ export function buildTurnPrompt(messages, toolNames) {
   for (let i = 0; i < splitIdx; i++) {
     const msg = nonSystem[i];
     if (msg.role === 'user') {
+      if (userMessageKind(msg) !== null) continue;
       const text = blocksToPlainText(msg.content).trim();
-      if (!text || isEphemeralNotice(text)) continue;
+      if (!text) continue;
       history.push(`<user_turn>\n${text}\n</user_turn>`);
     } else if (msg.role === 'assistant') {
       const text = blocksToPlainText(msg.content).trim();
@@ -80,8 +133,9 @@ export function buildTurnPrompt(messages, toolNames) {
     if (msg.role === 'user') {
       const text = blocksToPlainText(msg.content).trim();
       if (!text) continue;
-      if (isEphemeralNotice(text)) notices.push(text);
-      else current.push(text);
+      const kind = userMessageKind(msg);
+      if (kind === 'transient') notices.push(text);
+      else if (kind === null) current.push(text);
     } else if (msg.role === 'developer') {
       const text = blocksToPlainText(msg.content).trim();
       if (text) notices.push(text);
@@ -111,4 +165,98 @@ export function buildAuxPrompt(messages) {
     }
   }
   return parts.join('\n\n') || 'Continue.';
+}
+
+/**
+ * Canonical view of the DSH history used to decide whether a parked Doubao ACP
+ * session already holds it. Entries keep only real conversation messages:
+ * system, durable setup reminders, and per-step notices are tracked separately
+ * (systemHash / setupHash) or excluded so they can never break prefix matching.
+ */
+export function historySnapshot(messages) {
+  const nonSystem = messages.filter((m) => m.role !== 'system');
+  const entries = [];
+  nonSystem.forEach((msg, index) => {
+    let text = blocksToPlainText(msg.content);
+    if (msg.role === 'user') {
+      if (userMessageKind(msg) !== null) return;
+      text = text.trim();
+      if (!text) return;
+    }
+    const hasToolCall = msg.role === 'assistant' && Array.isArray(msg.content)
+      && msg.content.some((block) => block.type === 'tool-call');
+    const hash = digest(JSON.stringify([msg.role, msg.toolCallId ?? null, Boolean(msg.isError), text]));
+    entries.push({ index, role: msg.role, text, hasToolCall, hash });
+  });
+  const setup = collectSetup(messages);
+  return {
+    nonSystem,
+    entries,
+    hashes: entries.map((e) => e.hash),
+    systemHash: digest(systemText(messages)),
+    setupHash: digest(setup.join('\n\n')),
+  };
+}
+
+const squash = (text) => text.replace(/\s+/g, '');
+
+/**
+ * Returns { start } (index into snapshot.nonSystem just after the session's own
+ * final answer) when the history is exactly: what the session saw + that final
+ * answer + new user/developer messages. Starting after the answer keeps the
+ * reminders interleaved around the first exchange from being sent again.
+ * Anything else returns null and the caller replays in full.
+ */
+export function planIncremental(snapshot, seen, finalText) {
+  const { entries } = snapshot;
+  if (!seen.length || entries.length <= seen.length) return null;
+  for (let i = 0; i < seen.length; i++) if (entries[i].hash !== seen[i]) return null;
+  let k = seen.length;
+  const answer = [];
+  let boundary = -1;
+  while (k < entries.length && entries[k].role === 'assistant') {
+    if (entries[k].hasToolCall) return null;
+    answer.push(entries[k].text);
+    boundary = entries[k].index;
+    k++;
+  }
+  if (boundary < 0 || squash(answer.join('')) !== squash(finalText ?? '')) return null;
+  const tail = entries.slice(k);
+  if (!tail.some((e) => e.role === 'user' && e.text.trim())) return null;
+  if (tail.some((e) => e.role !== 'user' && e.role !== 'developer')) return null;
+  return { start: boundary + 1 };
+}
+
+export function buildIncrementalPrompt(messages, snapshot, start, systemChanged, setupChanged, toolNames) {
+  const parts = [];
+  if (systemChanged) {
+    parts.push('The workspace guidelines changed; the following replaces the earlier ones.\n'
+      + formatGuidelines(systemText(messages), toolNames));
+  }
+  if (setupChanged) {
+    const setup = collectSetup(messages);
+    parts.push(setup.length > 0
+      ? 'The workspace setup changed; the following replaces the earlier workspace instructions, session context, and skills catalog.\n' + formatSetup(setup)
+      : 'The workspace setup was cleared; earlier workspace instructions, session context, and skills catalog no longer apply.');
+  }
+  const notices = [];
+  const current = [];
+  for (let i = start; i < snapshot.nonSystem.length; i++) {
+    const msg = snapshot.nonSystem[i];
+    if (msg.role === 'developer') {
+      const text = blocksToPlainText(msg.content).trim();
+      if (text) notices.push(text);
+      continue;
+    }
+    if (msg.role !== 'user') continue;
+    const text = blocksToPlainText(msg.content).trim();
+    if (!text) continue;
+    const kind = userMessageKind(msg);
+    if (kind === 'transient') notices.push(text);
+    else if (kind === null) current.push(text);
+    // Durable setup updates are delivered once above through setupChanged, never per turn.
+  }
+  if (notices.length > 0) parts.push(`<runtime_context>\n${notices.join('\n\n')}\n</runtime_context>`);
+  if (current.length > 0) parts.push(current.join('\n\n'));
+  return parts.join('\n\n');
 }
